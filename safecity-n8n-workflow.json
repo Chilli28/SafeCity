@@ -1,0 +1,396 @@
+{
+  "name": "SafeCity — Update Router (Valkey)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "safecity-update",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook",
+      "name": "SafeCity Update Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 320],
+      "webhookId": "safecity-update-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalise every SafeCity update into a stable shape and a dedupe key.\nconst body = $input.first().json.body || $input.first().json || {};\nconst type = String(body.type || body.event || 'unknown').toLowerCase();\nconst id = String(\n  body.id\n    || body.incidentId\n    || body.streamId\n    || body.userId\n    || `${type}:${body.lat || ''}:${body.lng || ''}:${body.description || ''}`\n).slice(0, 120);\nconst timestamp = Number(body.timestamp || Date.now());\n\nreturn [{\n  json: {\n    type,\n    id,\n    timestamp,\n    isoTimestamp: new Date(timestamp).toISOString(),\n    dedupeKey: `n8n:dedupe:${type}:${id}`,\n    counterKey: `n8n:counters:${type}`,\n    counterTotalKey: 'n8n:counters:total',\n    recentListKey: 'n8n:recent:events',\n    payload: body\n  }\n}];"
+      },
+      "id": "node-normalize",
+      "name": "Normalise Update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 320]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "key": "={{ $json.dedupeKey }}",
+        "keyType": "automatic",
+        "options": {}
+      },
+      "id": "node-cache-get",
+      "name": "Valkey — Read Dedupe",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [680, 320],
+      "credentials": {
+        "redis": { "id": "REPLACE_WITH_VALKEY_CREDENTIAL_ID", "name": "Valkey" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.propertyName ? $json.propertyName : ($json[$json.dedupeKey] || $json.value || '') }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-duplicate",
+      "name": "Already Processed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [900, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $('Normalise Update').first().json;\nreturn [{\n  json: {\n    status: 'duplicate',\n    type: event.type,\n    id: event.id,\n    message: 'Update already processed within the dedupe window — skipped.'\n  }\n}];"
+      },
+      "id": "node-duplicate-noop",
+      "name": "Duplicate — Skip",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 180]
+    },
+    {
+      "parameters": {
+        "operation": "set",
+        "key": "={{ $('Normalise Update').first().json.dedupeKey }}",
+        "value": "={{ $('Normalise Update').first().json.isoTimestamp }}",
+        "keyType": "automatic",
+        "expire": true,
+        "ttl": 300,
+        "options": {}
+      },
+      "id": "node-cache-set",
+      "name": "Valkey — Write Dedupe",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [1140, 460],
+      "credentials": {
+        "redis": { "id": "REPLACE_WITH_VALKEY_CREDENTIAL_ID", "name": "Valkey" }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "incr",
+        "key": "={{ $('Normalise Update').first().json.counterTotalKey }}",
+        "expire": false,
+        "options": {}
+      },
+      "id": "node-counter-total",
+      "name": "Valkey — INCR Total",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [1340, 460],
+      "credentials": {
+        "redis": { "id": "REPLACE_WITH_VALKEY_CREDENTIAL_ID", "name": "Valkey" }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "incr",
+        "key": "={{ $('Normalise Update').first().json.counterKey }}",
+        "expire": true,
+        "ttl": 86400,
+        "options": {}
+      },
+      "id": "node-counter-type",
+      "name": "Valkey — INCR Type Counter",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [1540, 460],
+      "credentials": {
+        "redis": { "id": "REPLACE_WITH_VALKEY_CREDENTIAL_ID", "name": "Valkey" }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "push",
+        "list": "={{ $('Normalise Update').first().json.recentListKey }}",
+        "messageData": "={{ JSON.stringify({ type: $('Normalise Update').first().json.type, id: $('Normalise Update').first().json.id, ts: $('Normalise Update').first().json.isoTimestamp, payload: $('Normalise Update').first().json.payload }) }}",
+        "tail": false,
+        "options": {}
+      },
+      "id": "node-recent-push",
+      "name": "Valkey — Push Recent",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [1740, 460],
+      "credentials": {
+        "redis": { "id": "REPLACE_WITH_VALKEY_CREDENTIAL_ID", "name": "Valkey" }
+      }
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": false, "typeValidation": "loose" },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $('Normalise Update').first().json.type }}",
+                    "rightValue": "panic",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "panic"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": false, "typeValidation": "loose" },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $('Normalise Update').first().json.type }}",
+                    "rightValue": "severity_threshold",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "severity"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": false, "typeValidation": "loose" },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $('Normalise Update').first().json.type }}",
+                    "rightValue": "incident_report",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "incident"
+            }
+          ]
+        },
+        "options": { "fallbackOutput": "extra" }
+      },
+      "id": "node-switch",
+      "name": "Route by Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1940, 460]
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $('Normalise Update').first().json;\nconst body = event.payload || {};\nreturn [{\n  json: {\n    embeds: [{\n      title: '🚨 PANIC ALERT — SafeCity',\n      color: 15158332,\n      fields: [\n        { name: 'User', value: String(body.userId || event.id || 'unknown'), inline: true },\n        { name: 'Location', value: `${body.lat ?? '?'}, ${body.lng ?? '?'}`, inline: true },\n        { name: 'Nearest Responder', value: body.responder || (Array.isArray(body.responders) && body.responders[0]?.id) || 'Searching...', inline: true },\n        { name: 'Time', value: event.isoTimestamp, inline: false },\n        { name: 'Maps Link', value: `https://maps.google.com/?q=${body.lat},${body.lng}`, inline: false }\n      ],\n      footer: { text: 'SafeCity Emergency System' }\n    }]\n  }\n}];"
+      },
+      "id": "node-format-panic",
+      "name": "Format Panic Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "YOUR_DISCORD_WEBHOOK_URL_HERE",
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "node-discord",
+      "name": "Discord — Panic Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2380, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $('Normalise Update').first().json;\nconst body = event.payload || {};\nconst topIncidents = (body.incidents || []).map((incident) => `• ${incident.description} (severity ${incident.severity})`).join('\\n');\nreturn [{\n  json: {\n    to: 'YOUR_ALERT_EMAIL_HERE',\n    subject: `⚠️ SafeCity Severity Alert — Zone: ${body.zone || 'Unknown'}`,\n    html: `\n      <h2>High Severity Cluster Detected</h2>\n      <p><strong>Zone:</strong> ${body.zone || 'Unknown'}</p>\n      <p><strong>Peak Score:</strong> ${body.peakScore || 'N/A'}</p>\n      <p><strong>Incident Count:</strong> ${body.incidentCount || 0} in the last 10 minutes</p>\n      <h3>Top Incidents:</h3>\n      <pre>${topIncidents}</pre>\n      <p><strong>Time:</strong> ${event.isoTimestamp}</p>\n      <p>Open the SafeCity dashboard to view the live heatmap.</p>\n    `\n  }\n}];"
+      },
+      "id": "node-format-email",
+      "name": "Format Severity Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 380]
+    },
+    {
+      "parameters": {
+        "fromEmail": "alerts@safecity.app",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "node-email",
+      "name": "Email — Severity Alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [2380, 380],
+      "credentials": {
+        "smtp": { "id": "REPLACE_WITH_SMTP_CREDENTIAL_ID", "name": "SMTP" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $('Normalise Update').first().json;\nconst body = event.payload || {};\nreturn [{\n  json: {\n    timestamp: event.isoTimestamp,\n    type: body.category || body.type || 'unknown',\n    description: body.description || '',\n    lat: body.lat || '',\n    lng: body.lng || '',\n    severity: body.severity || '',\n    userId: body.userId || 'anonymous',\n    similarIncidents: Array.isArray(body.similarIncidents) ? body.similarIncidents.length : 0,\n    status: 'reported'\n  }\n}];"
+      },
+      "id": "node-format-sheet",
+      "name": "Format Sheet Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 560]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": { "value": "YOUR_GOOGLE_SHEET_ID_HERE", "mode": "id" },
+        "sheetName": { "value": "Incidents", "mode": "name" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{ $json.timestamp }}",
+            "Type": "={{ $json.type }}",
+            "Description": "={{ $json.description }}",
+            "Latitude": "={{ $json.lat }}",
+            "Longitude": "={{ $json.lng }}",
+            "Severity": "={{ $json.severity }}",
+            "User": "={{ $json.userId }}",
+            "Similar Incidents Found": "={{ $json.similarIncidents }}",
+            "Status": "={{ $json.status }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "node-sheets",
+      "name": "Google Sheets — Log Incident",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2380, 560],
+      "credentials": {
+        "googleSheetsOAuth2Api": { "id": "REPLACE_WITH_GSHEETS_CREDENTIAL_ID", "name": "Google Sheets" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $('Normalise Update').first().json;\nreturn [{\n  json: {\n    status: 'logged',\n    type: event.type,\n    id: event.id,\n    message: 'Update cached in Valkey but no per-type dispatcher was wired for this event type.'\n  }\n}];"
+      },
+      "id": "node-default",
+      "name": "Other Update — Cached Only",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 740]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'received', type: $('Normalise Update').first().json.type, id: $('Normalise Update').first().json.id, dedupeKey: $('Normalise Update').first().json.dedupeKey, processedAt: $('Normalise Update').first().json.isoTimestamp }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "node-respond-ok",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2620, 460]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'duplicate', type: $('Normalise Update').first().json.type, id: $('Normalise Update').first().json.id }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "node-respond-duplicate",
+      "name": "Respond 200 (Duplicate)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1340, 180]
+    }
+  ],
+  "connections": {
+    "SafeCity Update Webhook": {
+      "main": [[{ "node": "Normalise Update", "type": "main", "index": 0 }]]
+    },
+    "Normalise Update": {
+      "main": [[{ "node": "Valkey — Read Dedupe", "type": "main", "index": 0 }]]
+    },
+    "Valkey — Read Dedupe": {
+      "main": [[{ "node": "Already Processed?", "type": "main", "index": 0 }]]
+    },
+    "Already Processed?": {
+      "main": [
+        [{ "node": "Duplicate — Skip", "type": "main", "index": 0 }],
+        [{ "node": "Valkey — Write Dedupe", "type": "main", "index": 0 }]
+      ]
+    },
+    "Duplicate — Skip": {
+      "main": [[{ "node": "Respond 200 (Duplicate)", "type": "main", "index": 0 }]]
+    },
+    "Valkey — Write Dedupe": {
+      "main": [[{ "node": "Valkey — INCR Total", "type": "main", "index": 0 }]]
+    },
+    "Valkey — INCR Total": {
+      "main": [[{ "node": "Valkey — INCR Type Counter", "type": "main", "index": 0 }]]
+    },
+    "Valkey — INCR Type Counter": {
+      "main": [[{ "node": "Valkey — Push Recent", "type": "main", "index": 0 }]]
+    },
+    "Valkey — Push Recent": {
+      "main": [[{ "node": "Route by Type", "type": "main", "index": 0 }]]
+    },
+    "Route by Type": {
+      "panic":    [[{ "node": "Format Panic Payload", "type": "main", "index": 0 }]],
+      "severity": [[{ "node": "Format Severity Email", "type": "main", "index": 0 }]],
+      "incident": [[{ "node": "Format Sheet Row", "type": "main", "index": 0 }]],
+      "extra":    [[{ "node": "Other Update — Cached Only", "type": "main", "index": 0 }]]
+    },
+    "Format Panic Payload": {
+      "main": [[{ "node": "Discord — Panic Alert", "type": "main", "index": 0 }]]
+    },
+    "Format Severity Email": {
+      "main": [[{ "node": "Email — Severity Alert", "type": "main", "index": 0 }]]
+    },
+    "Format Sheet Row": {
+      "main": [[{ "node": "Google Sheets — Log Incident", "type": "main", "index": 0 }]]
+    },
+    "Discord — Panic Alert": {
+      "main": [[{ "node": "Respond 200 OK", "type": "main", "index": 0 }]]
+    },
+    "Email — Severity Alert": {
+      "main": [[{ "node": "Respond 200 OK", "type": "main", "index": 0 }]]
+    },
+    "Google Sheets — Log Incident": {
+      "main": [[{ "node": "Respond 200 OK", "type": "main", "index": 0 }]]
+    },
+    "Other Update — Cached Only": {
+      "main": [[{ "node": "Respond 200 OK", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": [{ "name": "SafeCity" }, { "name": "Valkey" }]
+}
